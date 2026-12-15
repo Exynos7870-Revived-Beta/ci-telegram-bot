@@ -9,7 +9,6 @@ use github::{diagnose_log, resolve_device_alias, GitHubClient};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use state::{BotState, CachedFile, TestReport, TrackedWorkflow};
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -127,7 +126,6 @@ async fn main() {
     let tg = Arc::new(TelegramClient::new(cfg.tg_token.clone()));
     let gh = Arc::new(GitHubClient::new(cfg.gh_token.clone()));
     let state = Arc::new(Mutex::new(BotState::load(&cfg.state_path)));
-    let stalled_alerted = Arc::new(Mutex::new(HashSet::<String>::new()));
 
     let _ = tg.set_my_commands().await;
 
@@ -155,7 +153,6 @@ async fn main() {
     let gh_watch = Arc::clone(&gh);
     let st_watch = Arc::clone(&state);
     let cfg_watch = Arc::clone(&cfg);
-    let stalled_watch = Arc::clone(&stalled_alerted);
 
     let watcher = tokio::spawn(async move {
         loop {
@@ -165,7 +162,6 @@ async fn main() {
                 &tg_watch,
                 &gh_watch,
                 &st_watch,
-                &stalled_watch,
             )
             .await
             {
@@ -214,7 +210,6 @@ async fn poll_circleci(
     tg: &TelegramClient,
     gh: &GitHubClient,
     state: &Mutex<BotState>,
-    stalled_alerted: &Mutex<HashSet<String>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     for &branch in BRANCHES {
         let Some(pipe) = circle.latest_pipeline(branch).await? else {
@@ -314,29 +309,6 @@ async fn poll_circleci(
             }
         };
         let jobs = circle.workflow_jobs(&wf_id).await.unwrap_or_default();
-
-        // Stalled job watchdog (>50m running)
-        for j in &jobs {
-            if j.status == "running" {
-                if let Some(sa) = &j.started_at {
-                    let mins = elapsed_minutes(sa, None);
-                    if mins >= 50 {
-                        let key = format!("{}:{}", wf_id, j.name);
-                        let mut alerted = stalled_alerted.lock().await;
-                        if !alerted.contains(&key) {
-                            alerted.insert(key);
-                            let _ = tg
-                                .send_message(
-                                    cfg.chat_id,
-                                    &format!("⏰ <b>Stalled job alert:</b> <code>{}</code> running {}m", escape_html(&j.name), mins),
-                                    None,
-                                )
-                                .await;
-                        }
-                    }
-                }
-            }
-        }
 
         let has_failed = jobs
             .iter()
