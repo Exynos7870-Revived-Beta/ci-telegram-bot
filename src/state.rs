@@ -19,11 +19,30 @@ pub struct TrackedWorkflow {
     pub commit_line: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedFile {
+    pub file_id: String,
+    pub sha256: String,
+    pub filename: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestReport {
+    pub passed: bool,
+    pub reporter: String,
+    pub note: Option<String>,
+    pub timestamp: String,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct BotState {
     pub seen_workflows: HashSet<String>,
     pub tracked: HashMap<String, TrackedWorkflow>,
     pub tg_offset: i64,
+    #[serde(default)]
+    pub file_cache: HashMap<String, CachedFile>,
+    #[serde(default)]
+    pub test_matrix: HashMap<String, HashMap<String, TestReport>>,
 }
 
 impl BotState {

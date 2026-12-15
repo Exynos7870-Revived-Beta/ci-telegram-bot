@@ -1,5 +1,6 @@
 use crate::circleci::Job;
-use crate::github::{format_bytes, DeviceDownload};
+use crate::github::{format_bytes, DeviceDownload, DEVICES};
+use reqwest::multipart::{Form, Part};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -17,11 +18,17 @@ pub struct TgResponse<T> {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct TgDocument {
+    pub file_id: String,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct TgMessage {
     pub message_id: i64,
     pub from: Option<TgUser>,
     pub chat: TgChat,
     pub text: Option<String>,
+    pub document: Option<TgDocument>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -33,6 +40,7 @@ pub struct TgChat {
 pub struct TgUser {
     pub id: i64,
     pub username: Option<String>,
+    pub first_name: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -44,10 +52,17 @@ pub struct TgCallbackQuery {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct TgInlineQuery {
+    pub id: String,
+    pub query: String,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct TgUpdate {
     pub update_id: i64,
     pub message: Option<TgMessage>,
     pub callback_query: Option<TgCallbackQuery>,
+    pub inline_query: Option<TgInlineQuery>,
 }
 
 impl TelegramClient {
@@ -66,7 +81,11 @@ impl TelegramClient {
         let cmds = json!([
             {"command": "builds", "description": "Live status of all 4 CI pipelines"},
             {"command": "releases", "description": "Latest GitHub Releases for all builds"},
-            {"command": "get", "description": "Direct downloads for a device (e.g. /get j7xelte)"},
+            {"command": "devices", "description": "19-device picker for direct downloads"},
+            {"command": "get", "description": "Downloads & Send-to-Chat for a device"},
+            {"command": "matrix", "description": "19-device tester pass/fail matrix"},
+            {"command": "test", "description": "Log test result: /test <dev> <type> <pass|fail>"},
+            {"command": "changes", "description": "Latest 5 Git commits (twrp|ofox|pbrp|kernel)"},
             {"command": "inspect", "description": "Fetch error log tail for a CircleCI job #"},
             {"command": "build", "description": "Admin: trigger CI (twrp|ofox|pbrp|kernel)"},
             {"command": "rerun", "description": "Admin: rerun failed jobs (twrp|ofox|pbrp|kernel)"},
@@ -136,6 +155,54 @@ impl TelegramClient {
         Ok(resp.result.expect("sendMessage missing result"))
     }
 
+    pub async fn send_document_bytes(
+        &self,
+        chat_id: i64,
+        filename: String,
+        bytes: Vec<u8>,
+        caption_html: &str,
+    ) -> Result<TgMessage, reqwest::Error> {
+        let part = Part::bytes(bytes).file_name(filename);
+        let form = Form::new()
+            .text("chat_id", chat_id.to_string())
+            .text("caption", caption_html.to_string())
+            .text("parse_mode", "HTML")
+            .part("document", part);
+        let resp: TgResponse<TgMessage> = self
+            .http
+            .post(self.url("sendDocument"))
+            .multipart(form)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(resp.result.expect("sendDocument missing result"))
+    }
+
+    pub async fn send_document_id(
+        &self,
+        chat_id: i64,
+        file_id: &str,
+        caption_html: &str,
+    ) -> Result<TgMessage, reqwest::Error> {
+        let resp: TgResponse<TgMessage> = self
+            .http
+            .post(self.url("sendDocument"))
+            .json(&json!({
+                "chat_id": chat_id,
+                "document": file_id,
+                "caption": caption_html,
+                "parse_mode": "HTML"
+            }))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(resp.result.expect("sendDocument missing result"))
+    }
+
     pub async fn edit_message_text(
         &self,
         chat_id: i64,
@@ -175,6 +242,24 @@ impl TelegramClient {
                 "callback_query_id": callback_id,
                 "text": text,
                 "show_alert": show_alert
+            }))
+            .send()
+            .await?;
+        Ok(())
+    }
+
+    pub async fn answer_inline_query(
+        &self,
+        inline_query_id: &str,
+        results: Value,
+    ) -> Result<(), reqwest::Error> {
+        let _ = self
+            .http
+            .post(self.url("answerInlineQuery"))
+            .json(&json!({
+                "inline_query_id": inline_query_id,
+                "results": results,
+                "cache_time": 60
             }))
             .send()
             .await?;
@@ -346,7 +431,7 @@ pub fn build_keyboard(
     json!({ "inline_keyboard": rows })
 }
 
-pub fn build_device_keyboard(downloads: &[DeviceDownload]) -> Value {
+pub fn build_device_keyboard(device: &str, downloads: &[DeviceDownload], with_send_buttons: bool) -> Value {
     let mut rows: Vec<Vec<Value>> = Vec::new();
     for chunk in downloads.chunks(2) {
         let row = chunk
@@ -355,6 +440,41 @@ pub fn build_device_keyboard(downloads: &[DeviceDownload]) -> Value {
                 json!({
                     "text": format!("{} ({})", d.label, format_bytes(d.size)),
                     "url": d.url
+                })
+            })
+            .collect();
+        rows.push(row);
+    }
+
+    if with_send_buttons {
+        let send_keys = ["twrp_img", "fox_zip", "pbrp_zip", "k_susfs"];
+        let send_btns: Vec<Value> = downloads
+            .iter()
+            .filter(|d| send_keys.contains(&d.key.as_str()) && d.size < 49 * 1024 * 1024)
+            .map(|d| {
+                json!({
+                    "text": format!("📤 {}", d.label),
+                    "callback_data": format!("send:{}:{}", device, d.key)
+                })
+            })
+            .collect();
+        for chunk in send_btns.chunks(2) {
+            rows.push(chunk.to_vec());
+        }
+    }
+
+    json!({ "inline_keyboard": rows })
+}
+
+pub fn build_devices_picker() -> Value {
+    let mut rows: Vec<Vec<Value>> = Vec::new();
+    for chunk in DEVICES.chunks(3) {
+        let row = chunk
+            .iter()
+            .map(|&d| {
+                json!({
+                    "text": d,
+                    "callback_data": format!("dev:{}", d)
                 })
             })
             .collect();

@@ -4,10 +4,7 @@ Rust watcher & Telegram controller for `Exynos7870-Revived-Beta/Releases` Circle
 
 ## Features
 - **Live CircleCI Cards**: Polls CircleCI v2 API, shows commit SHA & subject, live progress bar (`✅/⚙️/⏳/❌`), elapsed time, and auto-pins completed releases.
-- **Inline Buttons**: **📦 GitHub Release**, **🔧 CircleCI**, **📥 Device Downloads (19)** expandable 3-column grid, **📋 Error Log** tail fetcher, and admin-only **🔄 Rerun Failed** / **🛑 Cancel** callbacks.
-- **Commands & Shortcuts**:
-  - `/builds` or `/status` — Live overview of all 4 branches
-  - `/releases` — Latest GitHub Releases with asset counts & links
-  - `/get <device>` or `#<device>` (e.g. `#j7xelte`) — Direct download buttons with file sizes (`MB`/`KB`) for TWRP, OrangeFox, PBRP, and ZephyrKernel-24
-  - `/inspect <job#>` — Fetch failing CircleCI step log tail
-  - `/build <twrp|ofox|pbrp|kernel>`, `/rerun <...>`, `/cancel <...>` — Admin-only CI control
+- **Direct Telegram File Uploads (`📤`)**: Downloads `.img`/`.zip` (<50 MB) from GitHub Releases, computes `SHA256`, uploads via `sendDocument`, and caches Telegram `file_id` for instant re-sends.
+- **19-Device Picker & Tester Matrix**: `/devices` interactive grid, `/test <dev> <twrp|ofox|pbrp|kernel> <pass|fail> [note]`, and `/matrix` overview.
+- **Inline Mode (`@BatuhansCI_bot <device>`)**: Share device download cards in any Telegram chat.
+- **Admin CI Control**: `/build`, `/rerun`, `/cancel` (`<twrp|ofox|pbrp|kernel>`), `/inspect <job#>`, and **📋 Error Log** button.
