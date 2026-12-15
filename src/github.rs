@@ -1,5 +1,7 @@
 use reqwest::Client;
 use serde::Deserialize;
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ReleaseAsset {
@@ -12,7 +14,6 @@ pub struct ReleaseAsset {
 pub struct Release {
     pub tag_name: String,
     pub html_url: String,
-    pub published_at: Option<String>,
     pub assets: Vec<ReleaseAsset>,
 }
 
@@ -43,6 +44,75 @@ pub struct GhAuthor {
     pub name: String,
 }
 
+pub struct GitHubClient {
+    http: Client,
+    token: Option<String>,
+    cache: Mutex<Option<(Instant, Vec<Release>)>>,
+}
+
+impl GitHubClient {
+    pub fn new(token: Option<String>) -> Self {
+        Self {
+            http: Client::new(),
+            token,
+            cache: Mutex::new(None),
+        }
+    }
+
+    pub async fn fetch_releases(&self, force: bool) -> Result<Vec<Release>, reqwest::Error> {
+        if !force {
+            let guard = self.cache.lock().await;
+            if let Some((ts, rels)) = &*guard {
+                if ts.elapsed() < Duration::from_secs(60) {
+                    return Ok(rels.clone());
+                }
+            }
+        }
+        let url = "https://api.github.com/repos/Exynos7870-Revived-Beta/Releases/releases?per_page=15";
+        let mut req = self.http.get(url).header("User-Agent", "ci-telegram-bot/0.4");
+        if let Some(tok) = &self.token {
+            req = req.header("Authorization", format!("Bearer {}", tok));
+        }
+        let rels: Vec<Release> = req.send().await?.error_for_status()?.json().await?;
+        let mut guard = self.cache.lock().await;
+        *guard = Some((Instant::now(), rels.clone()));
+        Ok(rels)
+    }
+
+    pub async fn latest_release_for_branch(
+        &self,
+        branch: &str,
+        force: bool,
+    ) -> Result<Option<Release>, reqwest::Error> {
+        let prefix = tag_prefix_for_branch(branch);
+        let rels = self.fetch_releases(force).await?;
+        Ok(rels
+            .into_iter()
+            .find(|r| !prefix.is_empty() && r.tag_name.starts_with(prefix)))
+    }
+
+    pub async fn fetch_commits(
+        &self,
+        repo: &str,
+        branch: &str,
+    ) -> Result<Vec<GhCommitItem>, reqwest::Error> {
+        let url = format!(
+            "https://api.github.com/repos/{}/commits?sha={}&per_page=5",
+            repo, branch
+        );
+        let mut req = self.http.get(url).header("User-Agent", "ci-telegram-bot/0.4");
+        if let Some(tok) = &self.token {
+            req = req.header("Authorization", format!("Bearer {}", tok));
+        }
+        req.send().await?.error_for_status()?.json().await
+    }
+
+    pub async fn download_bytes(&self, url: &str) -> Result<Vec<u8>, reqwest::Error> {
+        let resp = self.http.get(url).send().await?.error_for_status()?;
+        Ok(resp.bytes().await?.to_vec())
+    }
+}
+
 pub const DEVICES: &[&str] = &[
     "a2corelte",
     "a3xpremiumlte",
@@ -65,6 +135,36 @@ pub const DEVICES: &[&str] = &[
     "on7xreflte",
 ];
 
+pub fn resolve_device_alias(raw: &str) -> Option<&'static str> {
+    let q = raw.trim().to_lowercase();
+    if let Some(&exact) = DEVICES.iter().find(|&&d| d == q) {
+        return Some(exact);
+    }
+    let clean = q.strip_prefix("sm-").unwrap_or(&q);
+    match clean {
+        "a260" | "a260f" | "a260g" | "a2core" => Some("a2corelte"),
+        "a310" | "a310f" | "a310m" | "a310y" | "a32016" => Some("a3xpremiumlte"),
+        "a320" | "a320f" | "a320fl" | "a320y" | "a3" | "a32017" => Some("a3y17lte"),
+        "a600" | "a600f" | "a600fn" | "a600g" | "a6" => Some("a6lte"),
+        "t395" | "active2" => Some("gtactive2lte"),
+        "p580" | "note10wifi" => Some("gtanotexlwifi"),
+        "p585" | "p585y" | "note10lte" => Some("gtanotexllte"),
+        "t580" | "tabawifi" => Some("gtaxlwifi"),
+        "t585" | "tabalte" => Some("gtaxllte"),
+        "t583" | "gtaxlad" => Some("gtaxladwifi"),
+        "j530" | "j530f" | "j530fm" | "j530g" | "j5pro" => Some("j5y17lte"),
+        "j600" | "j600f" | "j600fn" | "j600g" | "j6" => Some("j6lte"),
+        "j701" | "j701f" | "j701m" | "j7nxt" | "j7core" => Some("j7velte"),
+        "j710" | "j710f" | "j710fn" | "j710gn" | "j710mn" | "j72016" => Some("j7xelte"),
+        "j730" | "j730f" | "j730fm" | "j730g" | "j730gm" | "j7pro" => Some("j7y17lte"),
+        "j737" | "j7top" => Some("j7toplte"),
+        "m105" | "m105f" | "m105g" | "m105m" | "m10" => Some("m10lte"),
+        "g610" | "g610f" | "g610m" | "g610y" | "j7prime" => Some("on7xelte"),
+        "g611" | "g611f" | "g611ff" | "g611m" | "j7prime2" => Some("on7xreflte"),
+        _ => None,
+    }
+}
+
 pub fn format_bytes(bytes: u64) -> String {
     const MIB: f64 = 1024.0 * 1024.0;
     const KIB: f64 = 1024.0;
@@ -86,46 +186,6 @@ pub fn tag_prefix_for_branch(branch: &str) -> &str {
         "kernel-24" => "zephyrkernel-24-",
         _ => "",
     }
-}
-
-pub async fn fetch_releases(http: &Client) -> Result<Vec<Release>, reqwest::Error> {
-    let url = "https://api.github.com/repos/Exynos7870-Revived-Beta/Releases/releases?per_page=15";
-    http.get(url)
-        .header("User-Agent", "ci-telegram-bot/0.3")
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await
-}
-
-pub async fn fetch_commits(
-    http: &Client,
-    repo: &str,
-    branch: &str,
-) -> Result<Vec<GhCommitItem>, reqwest::Error> {
-    let url = format!(
-        "https://api.github.com/repos/{}/commits?sha={}&per_page=5",
-        repo, branch
-    );
-    http.get(url)
-        .header("User-Agent", "ci-telegram-bot/0.3")
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await
-}
-
-pub async fn latest_release_for_branch(
-    http: &Client,
-    branch: &str,
-) -> Result<Option<Release>, reqwest::Error> {
-    let prefix = tag_prefix_for_branch(branch);
-    let releases = fetch_releases(http).await?;
-    Ok(releases
-        .into_iter()
-        .find(|r| !prefix.is_empty() && r.tag_name.starts_with(prefix)))
 }
 
 pub fn device_downloads(release: &Release, branch: &str) -> Vec<DeviceDownload> {
@@ -257,4 +317,63 @@ pub fn device_all_downloads(releases: &[Release], device: &str) -> Vec<DeviceDow
     }
 
     out
+}
+
+pub fn diagnose_log(text: &str) -> Vec<String> {
+    let mut findings = Vec::new();
+    let lower = text.to_lowercase();
+
+    if text.contains("Partition_Size= bytes") || text.contains("Cleaning the recovery partition ()") {
+        findings.push("• <b>Missing recovery partition path</b> in installer zip (use updated zip or flash <code>.img</code>/<code>.tar</code>).".to_string());
+    }
+    if lower.contains("invalid ramdisk length") || lower.contains("exceeds 14680064") {
+        findings.push("• <b>sboot 14 MiB ramdisk limit exceeded</b>.".to_string());
+    }
+    if lower.contains("kernel panic") || lower.contains("unable to handle kernel") {
+        findings.push("• <b>Kernel panic / oops</b> detected in log.".to_string());
+    }
+    if lower.contains("gr_init") || lower.contains("fbdev") {
+        let fb: Vec<&str> = text
+            .lines()
+            .filter(|l| l.contains("gr_init") || l.contains("fb0") || l.contains("FBIO"))
+            .take(2)
+            .collect();
+        if !fb.is_empty() {
+            findings.push(format!("• <b>Display/fbdev</b>: <code>{}</code>", fb.join(" | ")));
+        }
+    }
+    let avc_count = text.lines().filter(|l| l.contains("avc: denied")).count();
+    if avc_count > 0 {
+        findings.push(format!("• <b>SELinux</b>: {} <code>avc: denied</code> entries found.", avc_count));
+    }
+    let touch_lines: Vec<&str> = text
+        .lines()
+        .filter(|l| {
+            l.contains("sec_touchscreen")
+                || l.contains("mms_ts")
+                || l.contains("sec_ts")
+                || l.contains("ist30xx")
+                || l.contains("fts_ts")
+        })
+        .take(2)
+        .collect();
+    if !touch_lines.is_empty() {
+        findings.push(format!("• <b>Touch probe</b>: <code>{}</code>", touch_lines.join(" | ")));
+    }
+    let err_lines: Vec<&str> = text
+        .lines()
+        .filter(|l| {
+            let ll = l.to_lowercase();
+            ll.contains("fatal")
+                || ll.contains("e:[")
+                || ll.contains("failed with error")
+                || ll.contains("updater process ended with error")
+        })
+        .take(4)
+        .collect();
+    if !err_lines.is_empty() {
+        findings.push(format!("• <b>Errors</b>:\n<pre>{}</pre>", err_lines.join("\n")));
+    }
+
+    findings
 }

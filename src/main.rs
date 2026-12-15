@@ -5,12 +5,14 @@ mod telegram;
 
 use chrono::{DateTime, Utc};
 use circleci::{CircleClient, Pipeline};
-use reqwest::Client;
+use github::{diagnose_log, resolve_device_alias, GitHubClient};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use state::{BotState, CachedFile, TestReport, TrackedWorkflow};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 use telegram::{
     branch_label, build_device_keyboard, build_devices_picker, build_keyboard, escape_html,
     format_workflow_message, TelegramClient,
@@ -23,6 +25,7 @@ const BRANCHES: &[&str] = &["main", "fox_12.1", "pbrp_12.1", "kernel-24"];
 struct Config {
     tg_token: String,
     circle_token: String,
+    gh_token: Option<String>,
     chat_id: i64,
     admin_id: i64,
     project_slug: String,
@@ -35,6 +38,7 @@ impl Config {
         Self {
             tg_token: std::env::var("TELEGRAM_BOT_TOKEN").expect("TELEGRAM_BOT_TOKEN not set"),
             circle_token: std::env::var("CIRCLECI_TOKEN").expect("CIRCLECI_TOKEN not set"),
+            gh_token: std::env::var("GITHUB_TOKEN").ok().filter(|s| !s.is_empty()),
             chat_id: std::env::var("TELEGRAM_CHAT_ID")
                 .expect("TELEGRAM_CHAT_ID not set")
                 .parse()
@@ -114,14 +118,16 @@ fn resolve_test_kind(arg: &str) -> Option<&'static str> {
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt::init();
+    let started_at = Instant::now();
     let cfg = Arc::new(Config::from_env());
     let circle = Arc::new(CircleClient::new(
         cfg.circle_token.clone(),
         cfg.project_slug.clone(),
     ));
     let tg = Arc::new(TelegramClient::new(cfg.tg_token.clone()));
-    let gh_http = Arc::new(Client::new());
+    let gh = Arc::new(GitHubClient::new(cfg.gh_token.clone()));
     let state = Arc::new(Mutex::new(BotState::load(&cfg.state_path)));
+    let stalled_alerted = Arc::new(Mutex::new(HashSet::<String>::new()));
 
     let _ = tg.set_my_commands().await;
 
@@ -146,14 +152,22 @@ async fn main() {
 
     let c_watch = Arc::clone(&circle);
     let tg_watch = Arc::clone(&tg);
-    let gh_watch = Arc::clone(&gh_http);
+    let gh_watch = Arc::clone(&gh);
     let st_watch = Arc::clone(&state);
     let cfg_watch = Arc::clone(&cfg);
+    let stalled_watch = Arc::clone(&stalled_alerted);
 
     let watcher = tokio::spawn(async move {
         loop {
-            if let Err(e) =
-                poll_circleci(&cfg_watch, &c_watch, &tg_watch, &gh_watch, &st_watch).await
+            if let Err(e) = poll_circleci(
+                &cfg_watch,
+                &c_watch,
+                &tg_watch,
+                &gh_watch,
+                &st_watch,
+                &stalled_watch,
+            )
+            .await
             {
                 warn!("CircleCI poll error: {}", e);
             }
@@ -168,28 +182,39 @@ async fn main() {
 
     let c_bot = Arc::clone(&circle);
     let tg_bot = Arc::clone(&tg);
-    let gh_bot = Arc::clone(&gh_http);
+    let gh_bot = Arc::clone(&gh);
     let st_bot = Arc::clone(&state);
     let cfg_bot = Arc::clone(&cfg);
 
     let bot_loop = tokio::spawn(async move {
         loop {
-            if let Err(e) = poll_telegram(&cfg_bot, &c_bot, &tg_bot, &gh_bot, &st_bot).await {
+            if let Err(e) =
+                poll_telegram(&cfg_bot, &c_bot, &tg_bot, &gh_bot, &st_bot, started_at).await
+            {
                 warn!("Telegram poll error: {}", e);
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             }
         }
     });
 
-    let _ = tokio::join!(watcher, bot_loop);
+    tokio::select! {
+        _ = watcher => {},
+        _ = bot_loop => {},
+        _ = tokio::signal::ctrl_c() => {
+            info!("Shutdown signal received, flushing state...");
+            let st = state.lock().await;
+            st.save(&cfg.state_path);
+        }
+    }
 }
 
 async fn poll_circleci(
     cfg: &Config,
     circle: &CircleClient,
     tg: &TelegramClient,
-    gh_http: &Client,
+    gh: &GitHubClient,
     state: &Mutex<BotState>,
+    stalled_alerted: &Mutex<HashSet<String>>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     for &branch in BRANCHES {
         let Some(pipe) = circle.latest_pipeline(branch).await? else {
@@ -215,7 +240,7 @@ async fn poll_circleci(
             let mut rel_tag = None;
             let mut downloads = Vec::new();
             if wf.status == "success" {
-                if let Ok(Some(rel)) = github::latest_release_for_branch(gh_http, branch).await {
+                if let Ok(Some(rel)) = gh.latest_release_for_branch(branch, true).await {
                     downloads = github::device_downloads(&rel, branch);
                     rel_url = Some(rel.html_url);
                     rel_tag = Some(rel.tag_name);
@@ -289,6 +314,30 @@ async fn poll_circleci(
             }
         };
         let jobs = circle.workflow_jobs(&wf_id).await.unwrap_or_default();
+
+        // Stalled job watchdog (>50m running)
+        for j in &jobs {
+            if j.status == "running" {
+                if let Some(sa) = &j.started_at {
+                    let mins = elapsed_minutes(sa, None);
+                    if mins >= 50 {
+                        let key = format!("{}:{}", wf_id, j.name);
+                        let mut alerted = stalled_alerted.lock().await;
+                        if !alerted.contains(&key) {
+                            alerted.insert(key);
+                            let _ = tg
+                                .send_message(
+                                    cfg.chat_id,
+                                    &format!("⏰ <b>Stalled job alert:</b> <code>{}</code> running {}m", escape_html(&j.name), mins),
+                                    None,
+                                )
+                                .await;
+                        }
+                    }
+                }
+            }
+        }
+
         let has_failed = jobs
             .iter()
             .any(|j| matches!(j.status.as_str(), "failed" | "infrastructure_fail" | "timedout"));
@@ -303,7 +352,7 @@ async fn poll_circleci(
         let elapsed = elapsed_minutes(&wf.created_at, wf.stopped_at.as_deref());
         let mut downloads = Vec::new();
         if wf.status == "success" {
-            if let Ok(Some(rel)) = github::latest_release_for_branch(gh_http, &tw.branch).await {
+            if let Ok(Some(rel)) = gh.latest_release_for_branch(&tw.branch, true).await {
                 downloads = github::device_downloads(&rel, &tw.branch);
                 tw.release_url = Some(rel.html_url);
                 tw.release_tag = Some(rel.tag_name);
@@ -374,36 +423,35 @@ fn format_device_status_line(state: &BotState, dev: &str) -> String {
 
 async fn handle_device_lookup(
     tg: &TelegramClient,
-    gh_http: &Client,
+    gh: &GitHubClient,
     state: &Mutex<BotState>,
     chat_id: i64,
     dev_raw: &str,
 ) {
-    let dev = dev_raw.trim().to_lowercase();
-    if !github::DEVICES.contains(&dev.as_str()) {
+    let Some(dev) = resolve_device_alias(dev_raw) else {
         let list = github::DEVICES.join(", ");
         let _ = tg
             .send_message(
                 chat_id,
                 &format!(
-                    "❓ Unknown device <code>{}</code>.\n<b>Supported (19):</b> <code>{}</code>",
-                    escape_html(&dev),
+                    "❓ Unknown device <code>{}</code>.\n<b>Supported (19):</b> <code>{}</code>\n<i>Tip: You can also use Samsung model numbers like <code>#sm-j710f</code> or <code>#j7prime</code>.</i>",
+                    escape_html(dev_raw),
                     escape_html(&list)
                 ),
                 None,
             )
             .await;
         return;
-    }
+    };
 
-    match github::fetch_releases(gh_http).await {
+    match gh.fetch_releases(false).await {
         Ok(rels) => {
-            let dls = github::device_all_downloads(&rels, &dev);
+            let dls = github::device_all_downloads(&rels, dev);
             if dls.is_empty() {
                 let _ = tg
                     .send_message(
                         chat_id,
-                        &format!("No release assets found yet for <code>{}</code>.", escape_html(&dev)),
+                        &format!("No release assets found yet for <code>{}</code>.", escape_html(dev)),
                         None,
                     )
                     .await;
@@ -411,14 +459,14 @@ async fn handle_device_lookup(
             }
             let status_line = {
                 let st = state.lock().await;
-                format_device_status_line(&st, &dev)
+                format_device_status_line(&st, dev)
             };
             let text = format!(
                 "📱 <b>Downloads for <code>{}</code></b>\n<b>Tested:</b> {}\nTap a link to download, or 📤 to upload directly into Telegram:",
-                escape_html(&dev),
+                escape_html(dev),
                 status_line
             );
-            let kb = build_device_keyboard(&dev, &dls, true);
+            let kb = build_device_keyboard(dev, &dls, true);
             let _ = tg.send_message(chat_id, &text, Some(kb)).await;
         }
         Err(e) => {
@@ -433,8 +481,9 @@ async fn poll_telegram(
     cfg: &Config,
     circle: &CircleClient,
     tg: &TelegramClient,
-    gh_http: &Client,
+    gh: &GitHubClient,
     state: &Mutex<BotState>,
+    started_at: Instant,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let offset = { state.lock().await.tg_offset };
     let updates = tg.get_updates(offset).await?;
@@ -449,14 +498,19 @@ async fn poll_telegram(
 
         if let Some(iq) = upd.inline_query {
             let q = iq.query.trim().to_lowercase();
-            let matching: Vec<&str> = github::DEVICES
-                .iter()
-                .copied()
-                .filter(|d| q.is_empty() || d.contains(&q))
-                .take(10)
-                .collect();
+            let alias = resolve_device_alias(&q);
+            let matching: Vec<&str> = if let Some(exact) = alias {
+                vec![exact]
+            } else {
+                github::DEVICES
+                    .iter()
+                    .copied()
+                    .filter(|d| q.is_empty() || d.contains(&q))
+                    .take(10)
+                    .collect()
+            };
             let mut results = Vec::new();
-            if let Ok(rels) = github::fetch_releases(gh_http).await {
+            if let Ok(rels) = gh.fetch_releases(false).await {
                 for dev in matching {
                     let dls = github::device_all_downloads(&rels, dev);
                     if dls.is_empty() {
@@ -480,12 +534,38 @@ async fn poll_telegram(
         }
 
         if let Some(msg) = upd.message {
+            // Auto-diagnose uploaded .log / .txt files (<5 MB)
+            if let Some(doc) = &msg.document {
+                let fname = doc.file_name.as_deref().unwrap_or("");
+                let fsize = doc.file_size.unwrap_or(0);
+                if fsize > 0
+                    && fsize < 5 * 1024 * 1024
+                    && (fname.ends_with(".log")
+                        || fname.ends_with(".txt")
+                        || fname.contains("ramoops")
+                        || fname.contains("last_kmsg"))
+                {
+                    if let Ok(bytes) = tg.get_file_bytes(&doc.file_id).await {
+                        let txt = String::from_utf8_lossy(&bytes);
+                        let findings = diagnose_log(&txt);
+                        if !findings.is_empty() {
+                            let reply = format!(
+                                "🔍 <b>Auto-Diagnosis for <code>{}</code></b>\n{}",
+                                escape_html(fname),
+                                findings.join("\n")
+                            );
+                            let _ = tg.send_message(msg.chat.id, &reply, None).await;
+                        }
+                    }
+                }
+            }
+
             if let Some(text) = msg.text.as_deref() {
                 let trimmed = text.trim();
                 if let Some(tag) = trimmed.strip_prefix('#') {
                     let dev = tag.split_whitespace().next().unwrap_or("");
                     if !dev.is_empty() {
-                        handle_device_lookup(tg, gh_http, state, msg.chat.id, dev).await;
+                        handle_device_lookup(tg, gh, state, msg.chat.id, dev).await;
                     }
                     continue;
                 }
@@ -501,13 +581,33 @@ async fn poll_telegram(
                             • <code>/builds</code> or <code>/status</code> — Live CI status\n\
                             • <code>/releases</code> — Latest GitHub releases\n\
                             • <code>/devices</code> — Interactive 19-device picker\n\
-                            • <code>/get &lt;device&gt;</code> or <code>#&lt;device&gt;</code> — Direct downloads + 📤 Telegram upload\n\
+                            • <code>/get &lt;dev|model&gt;</code> or <code>#&lt;dev&gt;</code> — Downloads + 📤 upload (e.g. <code>#j7xelte</code>, <code>#sm-j710f</code>)\n\
                             • <code>/test &lt;dev&gt; &lt;twrp|ofox|pbrp|kernel&gt; &lt;pass|fail&gt; [note]</code> — Log tester result\n\
                             • <code>/matrix</code> — 19-device test matrix\n\
                             • <code>/changes &lt;twrp|ofox|pbrp|kernel&gt;</code> — Latest 5 commits\n\
                             • <code>/inspect &lt;job#&gt;</code> — Failed step log tail\n\
+                            • <code>/health</code> — Bot uptime & cache stats\n\
+                            • <i>Upload any .log/.txt/ramoops file for automatic diagnostics</i>\n\
                             • <code>/build</code> / <code>/rerun</code> / <code>/cancel</code> <code>&lt;twrp|ofox|pbrp|kernel&gt;</code> (Admin)";
                         let _ = tg.send_message(msg.chat.id, help, None).await;
+                    }
+                    "/health" => {
+                        let up_mins = started_at.elapsed().as_secs() / 60;
+                        let (tracked_cnt, cached_cnt) = {
+                            let st = state.lock().await;
+                            (st.tracked.len(), st.file_cache.len())
+                        };
+                        let gh_mode = if cfg.gh_token.is_some() { "5000/hr auth" } else { "60/hr unauth" };
+                        let _ = tg
+                            .send_message(
+                                msg.chat.id,
+                                &format!(
+                                    "💚 <b>Bot Health</b>\n• Uptime: <code>{}m</code>\n• Tracked workflows: <code>{}</code>\n• Cached TG files: <code>{}</code>\n• GitHub API: <code>{}</code>",
+                                    up_mins, tracked_cnt, cached_cnt, gh_mode
+                                ),
+                                None,
+                            )
+                            .await;
                     }
                     "/devices" => {
                         let kb = build_devices_picker();
@@ -523,7 +623,12 @@ async fn poll_telegram(
                         let kind_arg = parts.next().unwrap_or("");
                         let res_arg = parts.next().unwrap_or("");
                         let note_rest: Vec<&str> = parts.collect();
-                        let dev = arg.trim().to_lowercase();
+                        let Some(dev) = resolve_device_alias(arg) else {
+                            let _ = tg
+                                .send_message(msg.chat.id, "Unknown device codename or model.", None)
+                                .await;
+                            continue;
+                        };
                         let Some(kind) = resolve_test_kind(kind_arg) else {
                             let _ = tg
                                 .send_message(
@@ -534,12 +639,6 @@ async fn poll_telegram(
                                 .await;
                             continue;
                         };
-                        if !github::DEVICES.contains(&dev.as_str()) {
-                            let _ = tg
-                                .send_message(msg.chat.id, "Unknown device codename.", None)
-                                .await;
-                            continue;
-                        }
                         let passed = match res_arg.to_lowercase().as_str() {
                             "pass" | "ok" | "working" | "boot" | "booted" => true,
                             "fail" | "broken" | "bug" | "bootloop" => false,
@@ -573,7 +672,7 @@ async fn poll_telegram(
                         {
                             let mut st = state.lock().await;
                             st.test_matrix
-                                .entry(dev.clone())
+                                .entry(dev.to_string())
                                 .or_default()
                                 .insert(kind.to_string(), report);
                             st.save(&cfg.state_path);
@@ -585,7 +684,7 @@ async fn poll_telegram(
                                 msg.chat.id,
                                 &format!(
                                     "{icon} Logged <b>{}</b> [<code>{}</code>] by @{}{}",
-                                    escape_html(&dev),
+                                    escape_html(dev),
                                     escape_html(kind),
                                     escape_html(&reporter),
                                     note_txt
@@ -629,7 +728,7 @@ async fn poll_telegram(
                         } else {
                             ("Exynos7870-Revived-Beta/Releases", branch, branch_label(branch))
                         };
-                        match github::fetch_commits(gh_http, repo, gh_branch).await {
+                        match gh.fetch_commits(repo, gh_branch).await {
                             Ok(commits) => {
                                 let mut lines = vec![format!("🔀 <b>Latest 5 commits — {}</b>", escape_html(title))];
                                 for c in commits {
@@ -692,7 +791,7 @@ async fn poll_telegram(
                         let _ = tg.send_message(msg.chat.id, &lines.join("\n"), Some(kb)).await;
                     }
                     "/releases" => {
-                        match github::fetch_releases(gh_http).await {
+                        match gh.fetch_releases(false).await {
                             Ok(rels) => {
                                 let mut lines = vec!["<b>Latest GitHub Releases</b>".to_string()];
                                 let mut rows = Vec::new();
@@ -725,10 +824,10 @@ async fn poll_telegram(
                     "/get" => {
                         if arg.is_empty() {
                             let _ = tg
-                                .send_message(msg.chat.id, "Usage: <code>/get j7xelte</code> or <code>#j7xelte</code>", None)
+                                .send_message(msg.chat.id, "Usage: <code>/get j7xelte</code> or <code>#sm-j710f</code>", None)
                                 .await;
                         } else {
-                            handle_device_lookup(tg, gh_http, state, msg.chat.id, arg).await;
+                            handle_device_lookup(tg, gh, state, msg.chat.id, arg).await;
                         }
                     }
                     "/inspect" => {
@@ -822,7 +921,21 @@ async fn poll_telegram(
 
             if let Some(dev) = data.strip_prefix("dev:") {
                 let _ = tg.answer_callback(&cb.id, "", false).await;
-                handle_device_lookup(tg, gh_http, state, target_chat, dev).await;
+                handle_device_lookup(tg, gh, state, target_chat, dev).await;
+                continue;
+            }
+
+            if let Some(dev) = data.strip_prefix("flash:") {
+                let _ = tg.answer_callback(&cb.id, "", false).await;
+                let guide = format!(
+                    "📖 <b>Flashing Guide for <code>{}</code></b>\n\
+                     • <b>Odin (.tar)</b>: Boot Download Mode (Vol- + Home/Power) -> AP slot -> Flash (disable Auto-Reboot if booting straight to recovery).\n\
+                     • <b>TWRP (.img)</b>: TWRP -> Install -> Install Image -> choose <b>Recovery</b>.\n\
+                     • <b>OrangeFox / PBRP (.zip)</b>: Flash in existing TWRP/OrangeFox/PBRP or <code>adb sideload</code>.\n\
+                     • <b>ZephyrKernel 24 (.zip)</b>: Flash AnyKernel3 zip (Normal / KSU / KSU+SuSFS) in recovery.",
+                    escape_html(dev)
+                );
+                let _ = tg.send_message(target_chat, &guide, None).await;
                 continue;
             }
 
@@ -831,7 +944,7 @@ async fn poll_telegram(
                     let _ = tg
                         .answer_callback(&cb.id, "Preparing file upload...", false)
                         .await;
-                    if let Ok(rels) = github::fetch_releases(gh_http).await {
+                    if let Ok(rels) = gh.fetch_releases(false).await {
                         let dls = github::device_all_downloads(&rels, dev);
                         if let Some(asset) = dls.into_iter().find(|d| d.key == key) {
                             let cached = { state.lock().await.file_cache.get(&asset.url).cloned() };
@@ -842,38 +955,35 @@ async fn poll_telegram(
                                     cf.sha256
                                 );
                                 let _ = tg.send_document_id(target_chat, &cf.file_id, &cap).await;
-                            } else if let Ok(resp) = gh_http.get(&asset.url).send().await {
-                                if let Ok(bytes) = resp.bytes().await {
-                                    let bytes_vec = bytes.to_vec();
-                                    let mut hasher = Sha256::new();
-                                    hasher.update(&bytes_vec);
-                                    let sha = format!("{:x}", hasher.finalize());
-                                    let cap = format!(
-                                        "📦 <code>{}</code>\nSHA256: <code>{}</code>",
-                                        escape_html(&asset.filename),
-                                        sha
-                                    );
-                                    if let Ok(sent) = tg
-                                        .send_document_bytes(
-                                            target_chat,
-                                            asset.filename.clone(),
-                                            bytes_vec,
-                                            &cap,
-                                        )
-                                        .await
-                                    {
-                                        if let Some(doc) = sent.document {
-                                            let mut st = state.lock().await;
-                                            st.file_cache.insert(
-                                                asset.url,
-                                                CachedFile {
-                                                    file_id: doc.file_id,
-                                                    sha256: sha,
-                                                    filename: asset.filename,
-                                                },
-                                            );
-                                            st.save(&cfg.state_path);
-                                        }
+                            } else if let Ok(bytes_vec) = gh.download_bytes(&asset.url).await {
+                                let mut hasher = Sha256::new();
+                                hasher.update(&bytes_vec);
+                                let sha = format!("{:x}", hasher.finalize());
+                                let cap = format!(
+                                    "📦 <code>{}</code>\nSHA256: <code>{}</code>",
+                                    escape_html(&asset.filename),
+                                    sha
+                                );
+                                if let Ok(sent) = tg
+                                    .send_document_bytes(
+                                        target_chat,
+                                        asset.filename.clone(),
+                                        bytes_vec,
+                                        &cap,
+                                    )
+                                    .await
+                                {
+                                    if let Some(doc) = sent.document {
+                                        let mut st = state.lock().await;
+                                        st.file_cache.insert(
+                                            asset.url,
+                                            CachedFile {
+                                                file_id: doc.file_id,
+                                                sha256: sha,
+                                                filename: asset.filename,
+                                            },
+                                        );
+                                        st.save(&cfg.state_path);
                                     }
                                 }
                             }
@@ -894,7 +1004,7 @@ async fn poll_telegram(
                     if let Some(mut tw) = tw_opt {
                         let mut downloads = Vec::new();
                         if let Ok(Some(rel)) =
-                            github::latest_release_for_branch(gh_http, &tw.branch).await
+                            gh.latest_release_for_branch(&tw.branch, false).await
                         {
                             downloads = github::device_downloads(&rel, &tw.branch);
                             tw.release_url = Some(rel.html_url);

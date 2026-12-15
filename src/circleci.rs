@@ -16,13 +16,11 @@ pub struct ItemsResponse<T> {
 #[derive(Debug, Clone, Deserialize)]
 pub struct VcsCommit {
     pub subject: Option<String>,
-    pub body: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct VcsInfo {
     pub revision: Option<String>,
-    pub branch: Option<String>,
     pub commit: Option<VcsCommit>,
 }
 
@@ -30,8 +28,6 @@ pub struct VcsInfo {
 pub struct Pipeline {
     pub id: String,
     pub number: u64,
-    pub state: String,
-    pub created_at: String,
     pub vcs: Option<VcsInfo>,
 }
 
@@ -42,17 +38,14 @@ pub struct Workflow {
     pub status: String,
     pub created_at: String,
     pub stopped_at: Option<String>,
-    pub pipeline_number: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Job {
-    pub id: String,
     pub name: String,
     pub status: String,
     pub job_number: Option<u64>,
     pub started_at: Option<String>,
-    pub stopped_at: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -62,7 +55,6 @@ pub struct RerunResponse {
 
 #[derive(Debug, Deserialize)]
 pub struct TriggerResponse {
-    pub id: String,
     pub number: u64,
 }
 

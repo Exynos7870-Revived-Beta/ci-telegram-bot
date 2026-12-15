@@ -13,13 +13,19 @@ pub struct TelegramClient {
 
 #[derive(Debug, Deserialize)]
 pub struct TgResponse<T> {
-    pub ok: bool,
     pub result: Option<T>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct TgDocument {
     pub file_id: String,
+    pub file_name: Option<String>,
+    pub file_size: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TgFile {
+    pub file_path: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -82,11 +88,12 @@ impl TelegramClient {
             {"command": "builds", "description": "Live status of all 4 CI pipelines"},
             {"command": "releases", "description": "Latest GitHub Releases for all builds"},
             {"command": "devices", "description": "19-device picker for direct downloads"},
-            {"command": "get", "description": "Downloads & Send-to-Chat for a device"},
+            {"command": "get", "description": "Downloads & Send-to-Chat (codename or SM-model)"},
             {"command": "matrix", "description": "19-device tester pass/fail matrix"},
             {"command": "test", "description": "Log test result: /test <dev> <type> <pass|fail>"},
             {"command": "changes", "description": "Latest 5 Git commits (twrp|ofox|pbrp|kernel)"},
             {"command": "inspect", "description": "Fetch error log tail for a CircleCI job #"},
+            {"command": "health", "description": "Bot uptime & laptop build-box health"},
             {"command": "build", "description": "Admin: trigger CI (twrp|ofox|pbrp|kernel)"},
             {"command": "rerun", "description": "Admin: rerun failed jobs (twrp|ofox|pbrp|kernel)"},
             {"command": "cancel", "description": "Admin: cancel running CI (twrp|ofox|pbrp|kernel)"},
@@ -113,6 +120,25 @@ impl TelegramClient {
             .send()
             .await?;
         Ok(())
+    }
+
+    pub async fn get_file_bytes(&self, file_id: &str) -> Result<Vec<u8>, reqwest::Error> {
+        let resp: TgResponse<TgFile> = self
+            .http
+            .get(self.url("getFile"))
+            .query(&[("file_id", file_id)])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let path = resp
+            .result
+            .and_then(|f| f.file_path)
+            .unwrap_or_default();
+        let dl_url = format!("https://api.telegram.org/file/bot{}/{}", self.token, path);
+        let bytes = self.http.get(&dl_url).send().await?.error_for_status()?.bytes().await?;
+        Ok(bytes.to_vec())
     }
 
     pub async fn get_updates(&self, offset: i64) -> Result<Vec<TgUpdate>, reqwest::Error> {
@@ -461,6 +487,10 @@ pub fn build_device_keyboard(device: &str, downloads: &[DeviceDownload], with_se
         for chunk in send_btns.chunks(2) {
             rows.push(chunk.to_vec());
         }
+        rows.push(vec![json!({
+            "text": "📖 How to Flash",
+            "callback_data": format!("flash:{}", device)
+        })]);
     }
 
     json!({ "inline_keyboard": rows })
