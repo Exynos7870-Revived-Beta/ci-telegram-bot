@@ -15,6 +15,8 @@ pub struct TrackedWorkflow {
     pub show_downloads: bool,
     pub release_url: Option<String>,
     pub release_tag: Option<String>,
+    #[serde(default)]
+    pub commit_line: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]

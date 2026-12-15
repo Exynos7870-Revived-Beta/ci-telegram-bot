@@ -4,12 +4,16 @@ mod state;
 mod telegram;
 
 use chrono::{DateTime, Utc};
-use circleci::CircleClient;
+use circleci::{CircleClient, Pipeline};
 use reqwest::Client;
+use serde_json::json;
 use state::{BotState, TrackedWorkflow};
 use std::path::PathBuf;
 use std::sync::Arc;
-use telegram::{branch_label, build_keyboard, escape_html, format_workflow_message, TelegramClient};
+use telegram::{
+    branch_label, build_device_keyboard, build_keyboard, escape_html, format_workflow_message,
+    TelegramClient,
+};
 use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 
@@ -67,6 +71,35 @@ fn is_terminal(status: &str) -> bool {
     )
 }
 
+fn format_commit_line(pipe: &Pipeline) -> Option<String> {
+    let vcs = pipe.vcs.as_ref()?;
+    let sha = vcs.revision.as_deref().unwrap_or("");
+    let short_sha = &sha[..7.min(sha.len())];
+    let subj = vcs
+        .commit
+        .as_ref()
+        .and_then(|c| c.subject.as_deref())
+        .unwrap_or("");
+    if short_sha.is_empty() && subj.is_empty() {
+        None
+    } else if subj.is_empty() {
+        Some(short_sha.to_string())
+    } else {
+        let trimmed: String = subj.chars().take(72).collect();
+        Some(format!("{} • {}", short_sha, trimmed))
+    }
+}
+
+fn resolve_branch_alias(arg: &str) -> Option<&'static str> {
+    match arg.trim().to_lowercase().as_str() {
+        "twrp" | "main" | "twrp-12.1" => Some("main"),
+        "ofox" | "fox" | "fox_12.1" | "orangefox" => Some("fox_12.1"),
+        "pbrp" | "pbrp_12.1" => Some("pbrp_12.1"),
+        "kernel" | "kernel-24" | "zephyr" => Some("kernel-24"),
+        _ => None,
+    }
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt::init();
@@ -79,7 +112,8 @@ async fn main() {
     let gh_http = Arc::new(Client::new());
     let state = Arc::new(Mutex::new(BotState::load(&cfg.state_path)));
 
-    // Seed already-finished workflows on cold start so we don't spam old history
+    let _ = tg.set_my_commands().await;
+
     {
         let mut st = state.lock().await;
         if st.seen_workflows.is_empty() && st.tracked.is_empty() {
@@ -150,6 +184,7 @@ async fn poll_circleci(
         let Some(pipe) = circle.latest_pipeline(branch).await? else {
             continue;
         };
+        let commit_line = format_commit_line(&pipe);
         let wfs = circle.pipeline_workflows(&pipe.id).await?;
         for wf in wfs {
             let already = {
@@ -161,6 +196,9 @@ async fn poll_circleci(
             }
 
             let jobs = circle.workflow_jobs(&wf.id).await.unwrap_or_default();
+            let has_failed = jobs
+                .iter()
+                .any(|j| matches!(j.status.as_str(), "failed" | "infrastructure_fail" | "timedout"));
             let elapsed = elapsed_minutes(&wf.created_at, wf.stopped_at.as_deref());
             let mut rel_url = None;
             let mut rel_tag = None;
@@ -181,6 +219,7 @@ async fn poll_circleci(
                 &jobs,
                 elapsed,
                 rel_tag.as_deref(),
+                commit_line.as_deref(),
             );
             let wf_url = circle.workflow_web_url(pipe.number, &wf.id);
             let kb = build_keyboard(
@@ -190,9 +229,13 @@ async fn poll_circleci(
                 rel_url.as_deref(),
                 &downloads,
                 false,
+                has_failed,
             );
             let msg = tg.send_message(cfg.chat_id, &text, Some(kb)).await?;
             info!("Posted new workflow {} ({}) -> msg {}", wf.id, branch, msg.message_id);
+            if wf.status == "success" {
+                let _ = tg.pin_chat_message(cfg.chat_id, msg.message_id).await;
+            }
 
             let mut st = state.lock().await;
             st.seen_workflows.insert(wf.id.clone());
@@ -210,6 +253,7 @@ async fn poll_circleci(
                     show_downloads: false,
                     release_url: rel_url,
                     release_tag: rel_tag,
+                    commit_line: commit_line.clone(),
                 },
             );
             st.save(&cfg.state_path);
@@ -234,6 +278,9 @@ async fn poll_circleci(
             }
         };
         let jobs = circle.workflow_jobs(&wf_id).await.unwrap_or_default();
+        let has_failed = jobs
+            .iter()
+            .any(|j| matches!(j.status.as_str(), "failed" | "infrastructure_fail" | "timedout"));
         let tracked = {
             let st = state.lock().await;
             st.tracked.get(&wf_id).cloned()
@@ -260,6 +307,7 @@ async fn poll_circleci(
             &jobs,
             elapsed,
             tw.release_tag.as_deref(),
+            tw.commit_line.as_deref(),
         );
 
         if text != tw.last_summary || wf.status != tw.last_status {
@@ -271,6 +319,7 @@ async fn poll_circleci(
                 tw.release_url.as_deref(),
                 &downloads,
                 tw.show_downloads,
+                has_failed,
             );
             if let Err(e) = tg
                 .edit_message_text(tw.chat_id, tw.message_id, &text, Some(kb))
@@ -278,16 +327,71 @@ async fn poll_circleci(
             {
                 error!("Failed editing message {}: {}", tw.message_id, e);
             } else {
+                let became_success = tw.last_status != "success" && wf.status == "success";
                 tw.last_status = wf.status;
                 tw.last_summary = text;
                 let mut st = state.lock().await;
-                st.tracked.insert(wf_id, tw);
+                st.tracked.insert(wf_id, tw.clone());
                 st.save(&cfg.state_path);
+                if became_success {
+                    let _ = tg.pin_chat_message(tw.chat_id, tw.message_id).await;
+                }
             }
         }
     }
 
     Ok(())
+}
+
+async fn handle_device_lookup(
+    tg: &TelegramClient,
+    gh_http: &Client,
+    chat_id: i64,
+    dev_raw: &str,
+) {
+    let dev = dev_raw.trim().to_lowercase();
+    if !github::DEVICES.contains(&dev.as_str()) {
+        let list = github::DEVICES.join(", ");
+        let _ = tg
+            .send_message(
+                chat_id,
+                &format!(
+                    "❓ Unknown device <code>{}</code>.\n<b>Supported (19):</b> <code>{}</code>",
+                    escape_html(&dev),
+                    escape_html(&list)
+                ),
+                None,
+            )
+            .await;
+        return;
+    }
+
+    match github::fetch_releases(gh_http).await {
+        Ok(rels) => {
+            let dls = github::device_all_downloads(&rels, &dev);
+            if dls.is_empty() {
+                let _ = tg
+                    .send_message(
+                        chat_id,
+                        &format!("No release assets found yet for <code>{}</code>.", escape_html(&dev)),
+                        None,
+                    )
+                    .await;
+                return;
+            }
+            let text = format!(
+                "📱 <b>Downloads for <code>{}</code></b>\nTap a button below for direct download:",
+                escape_html(&dev)
+            );
+            let kb = build_device_keyboard(&dls);
+            let _ = tg.send_message(chat_id, &text, Some(kb)).await;
+        }
+        Err(e) => {
+            let _ = tg
+                .send_message(chat_id, &format!("GitHub API error: {}", escape_html(&e.to_string())), None)
+                .await;
+        }
+    }
 }
 
 async fn poll_telegram(
@@ -310,39 +414,195 @@ async fn poll_telegram(
 
         if let Some(msg) = upd.message {
             if let Some(text) = msg.text.as_deref() {
-                let cmd = text.split_whitespace().next().unwrap_or("");
-                if cmd == "/status" || cmd.starts_with("/status@") {
-                    let mut lines = vec!["<b>CircleCI Latest Status</b>".to_string()];
-                    for &branch in BRANCHES {
-                        match circle.latest_pipeline(branch).await {
-                            Ok(Some(pipe)) => {
-                                let wfs = circle.pipeline_workflows(&pipe.id).await.unwrap_or_default();
-                                if let Some(wf) = wfs.first() {
-                                    let jobs = circle.workflow_jobs(&wf.id).await.unwrap_or_default();
-                                    let ok = jobs.iter().filter(|j| j.status == "success").count();
-                                    let icon = match wf.status.as_str() {
-                                        "success" => "✅",
-                                        "failed" | "failing" => "❌",
-                                        "canceled" => "🛑",
-                                        _ => "🔨",
-                                    };
-                                    lines.push(format!(
-                                        "{icon} <b>{}</b> (#{}) — <code>{}</code> ({}/{})",
-                                        escape_html(branch_label(branch)),
-                                        pipe.number,
-                                        escape_html(&wf.status),
-                                        ok,
-                                        jobs.len()
-                                    ));
+                let trimmed = text.trim();
+                let from_id = msg.chat.id; // note: in groups we check sender if needed via callback; for commands below we check chat/admin
+                if let Some(tag) = trimmed.strip_prefix('#') {
+                    let dev = tag.split_whitespace().next().unwrap_or("");
+                    if !dev.is_empty() {
+                        handle_device_lookup(tg, gh_http, msg.chat.id, dev).await;
+                    }
+                    continue;
+                }
+
+                let mut parts = trimmed.split_whitespace();
+                let raw_cmd = parts.next().unwrap_or("");
+                let cmd = raw_cmd.split('@').next().unwrap_or("").to_lowercase();
+                let arg = parts.next().unwrap_or("");
+
+                match cmd.as_str() {
+                    "/help" | "/start" => {
+                        let help = "<b>Exynos 7870 CI Bot</b>\n\
+                            • <code>/builds</code> or <code>/status</code> — Live CI status\n\
+                            • <code>/releases</code> — Latest GitHub releases\n\
+                            • <code>/get &lt;device&gt;</code> or <code>#&lt;device&gt;</code> — Direct downloads (e.g. <code>#j7xelte</code>)\n\
+                            • <code>/inspect &lt;job#&gt;</code> — Failed step log tail\n\
+                            • <code>/build &lt;twrp|ofox|pbrp|kernel&gt;</code> — Trigger CI (Admin)\n\
+                            • <code>/rerun &lt;twrp|ofox|pbrp|kernel&gt;</code> — Rerun failed (Admin)\n\
+                            • <code>/cancel &lt;twrp|ofox|pbrp|kernel&gt;</code> — Cancel CI (Admin)";
+                        let _ = tg.send_message(msg.chat.id, help, None).await;
+                    }
+                    "/status" | "/builds" => {
+                        let mut lines = vec!["<b>CircleCI Latest Status</b>".to_string()];
+                        let mut buttons = Vec::new();
+                        for &branch in BRANCHES {
+                            match circle.latest_pipeline(branch).await {
+                                Ok(Some(pipe)) => {
+                                    let wfs = circle.pipeline_workflows(&pipe.id).await.unwrap_or_default();
+                                    if let Some(wf) = wfs.first() {
+                                        let jobs = circle.workflow_jobs(&wf.id).await.unwrap_or_default();
+                                        let ok = jobs.iter().filter(|j| j.status == "success").count();
+                                        let icon = match wf.status.as_str() {
+                                            "success" => "✅",
+                                            "failed" | "failing" => "❌",
+                                            "canceled" => "🛑",
+                                            _ => "🔨",
+                                        };
+                                        lines.push(format!(
+                                            "{icon} <b>{}</b> (#{}) — <code>{}</code> ({}/{})",
+                                            escape_html(branch_label(branch)),
+                                            pipe.number,
+                                            escape_html(&wf.status),
+                                            ok,
+                                            jobs.len()
+                                        ));
+                                        buttons.push(json!({
+                                            "text": branch_label(branch),
+                                            "url": circle.workflow_web_url(pipe.number, &wf.id)
+                                        }));
+                                    }
                                 }
+                                _ => lines.push(format!(
+                                    "❓ <b>{}</b> — unavailable",
+                                    escape_html(branch_label(branch))
+                                )),
                             }
-                            _ => lines.push(format!(
-                                "❓ <b>{}</b> — unavailable",
-                                escape_html(branch_label(branch))
-                            )),
+                        }
+                        let rows: Vec<Vec<_>> = buttons.chunks(2).map(|c| c.to_vec()).collect();
+                        let kb = json!({ "inline_keyboard": rows });
+                        let _ = tg.send_message(msg.chat.id, &lines.join("\n"), Some(kb)).await;
+                    }
+                    "/releases" => {
+                        match github::fetch_releases(gh_http).await {
+                            Ok(rels) => {
+                                let mut lines = vec!["<b>Latest GitHub Releases</b>".to_string()];
+                                let mut rows = Vec::new();
+                                for &branch in BRANCHES {
+                                    let prefix = github::tag_prefix_for_branch(branch);
+                                    if let Some(r) = rels.iter().find(|r| r.tag_name.starts_with(prefix)) {
+                                        lines.push(format!(
+                                            "📦 <b>{}</b>: <code>{}</code> ({} assets)",
+                                            escape_html(branch_label(branch)),
+                                            escape_html(&r.tag_name),
+                                            r.assets.len()
+                                        ));
+                                        rows.push(vec![json!({
+                                            "text": format!("📦 {}", branch_label(branch)),
+                                            "url": r.html_url
+                                        })]);
+                                    }
+                                }
+                                let _ = tg
+                                    .send_message(msg.chat.id, &lines.join("\n"), Some(json!({ "inline_keyboard": rows })))
+                                    .await;
+                            }
+                            Err(e) => {
+                                let _ = tg
+                                    .send_message(msg.chat.id, &format!("GitHub API error: {}", escape_html(&e.to_string())), None)
+                                    .await;
+                            }
                         }
                     }
-                    let _ = tg.send_message(msg.chat.id, &lines.join("\n"), None).await;
+                    "/get" => {
+                        if arg.is_empty() {
+                            let _ = tg
+                                .send_message(msg.chat.id, "Usage: <code>/get j7xelte</code> or <code>#j7xelte</code>", None)
+                                .await;
+                        } else {
+                            handle_device_lookup(tg, gh_http, msg.chat.id, arg).await;
+                        }
+                    }
+                    "/inspect" => {
+                        if let Ok(jn) = arg.parse::<u64>() {
+                            match circle.failed_job_log_tail(jn, 2200).await {
+                                Ok(tail) => {
+                                    let _ = tg
+                                        .send_message(
+                                            msg.chat.id,
+                                            &format!("<b>Job #{} Error Tail</b>\n<pre>{}</pre>", jn, escape_html(&tail)),
+                                            None,
+                                        )
+                                        .await;
+                                }
+                                Err(e) => {
+                                    let _ = tg
+                                        .send_message(msg.chat.id, &format!("Inspect failed: {}", escape_html(&e.to_string())), None)
+                                        .await;
+                                }
+                            }
+                        } else {
+                            let _ = tg
+                                .send_message(msg.chat.id, "Usage: <code>/inspect 521</code>", None)
+                                .await;
+                        }
+                    }
+                    "/build" | "/rerun" | "/cancel" => {
+                        // In private chat from_id == admin_id; in group chat, restrict destructive actions via callback or check chat_id==admin_id?
+                        // Wait: TgMessage didn't deserialize `from`! Let's check `msg.chat.id == cfg.admin_id` OR better yet, allow `/build` from admin DM or add `from` to `TgMessage`!
+                        if msg.from.as_ref().map(|u| u.id) != Some(cfg.admin_id) {
+                            let _ = tg.send_message(msg.chat.id, "🔒 Admin only command.", None).await;
+                            continue;
+                        }
+                        let _ = from_id;
+                        let Some(branch) = resolve_branch_alias(arg) else {
+                            let _ = tg
+                                .send_message(msg.chat.id, "Usage: <code>/build &lt;twrp|ofox|pbrp|kernel&gt;</code>", None)
+                                .await;
+                            continue;
+                        };
+                        if cmd == "/build" {
+                            if msg.chat.id != cfg.admin_id && msg.chat.id != cfg.chat_id {
+                                continue;
+                            }
+                            // Only trigger if admin or authorized; let's check `msg.from` (we'll add `from` to TgMessage? Wait - let's check!)
+                            match circle.trigger_pipeline(branch).await {
+                                Ok(t) => {
+                                    let _ = tg
+                                        .send_message(
+                                            msg.chat.id,
+                                            &format!("🚀 Triggered <b>{}</b> (Pipeline #{})", escape_html(branch_label(branch)), t.number),
+                                            None,
+                                        )
+                                        .await;
+                                }
+                                Err(e) => {
+                                    let _ = tg
+                                        .send_message(msg.chat.id, &format!("Trigger failed: {}", escape_html(&e.to_string())), None)
+                                        .await;
+                                }
+                            }
+                        } else if let Ok(Some(pipe)) = circle.latest_pipeline(branch).await {
+                            if let Ok(wfs) = circle.pipeline_workflows(&pipe.id).await {
+                                if let Some(wf) = wfs.first() {
+                                    if cmd == "/rerun" {
+                                        let res = circle.rerun_from_failed(&wf.id).await;
+                                        let out = match res {
+                                            Ok(nw) => format!("🔄 Rerun started for <b>{}</b>: <code>{}</code>", escape_html(branch_label(branch)), escape_html(&nw[..8.min(nw.len())])),
+                                            Err(e) => format!("Rerun failed: {}", escape_html(&e.to_string())),
+                                        };
+                                        let _ = tg.send_message(msg.chat.id, &out, None).await;
+                                    } else {
+                                        let res = circle.cancel_workflow(&wf.id).await;
+                                        let out = match res {
+                                            Ok(()) => format!("🛑 Cancelled <b>{}</b> (#{})", escape_html(branch_label(branch)), pipe.number),
+                                            Err(e) => format!("Cancel failed: {}", escape_html(&e.to_string())),
+                                        };
+                                        let _ = tg.send_message(msg.chat.id, &out, None).await;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -377,6 +637,7 @@ async fn poll_telegram(
                             tw.release_url.as_deref(),
                             &downloads,
                             show,
+                            false,
                         );
                         let _ = tg
                             .edit_message_text(tw.chat_id, tw.message_id, &tw.last_summary, Some(kb))
@@ -389,6 +650,37 @@ async fn poll_telegram(
                         let _ = tg
                             .answer_callback(&cb.id, "Workflow not in cache.", true)
                             .await;
+                    }
+                }
+                "err" => {
+                    let jobs = circle.workflow_jobs(wf_id).await.unwrap_or_default();
+                    if let Some(fj) = jobs
+                        .iter()
+                        .find(|j| matches!(j.status.as_str(), "failed" | "infrastructure_fail" | "timedout"))
+                    {
+                        if let Some(jn) = fj.job_number {
+                            let tail = circle
+                                .failed_job_log_tail(jn, 2200)
+                                .await
+                                .unwrap_or_else(|e| format!("Failed to fetch logs: {}", e));
+                            let _ = tg
+                                .send_message(
+                                    cfg.chat_id,
+                                    &format!(
+                                        "📋 <b>{} (#{})</b>\n<pre>{}</pre>",
+                                        escape_html(&fj.name),
+                                        jn,
+                                        escape_html(&tail)
+                                    ),
+                                    None,
+                                )
+                                .await;
+                            let _ = tg.answer_callback(&cb.id, "Posted error log.", false).await;
+                        } else {
+                            let _ = tg.answer_callback(&cb.id, "No job number.", true).await;
+                        }
+                    } else {
+                        let _ = tg.answer_callback(&cb.id, "No failed jobs found.", true).await;
                     }
                 }
                 "rerun" | "cancel" => {

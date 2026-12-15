@@ -1,5 +1,5 @@
 use crate::circleci::Job;
-use crate::github::DeviceDownload;
+use crate::github::{format_bytes, DeviceDownload};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -19,6 +19,7 @@ pub struct TgResponse<T> {
 #[derive(Debug, Deserialize)]
 pub struct TgMessage {
     pub message_id: i64,
+    pub from: Option<TgUser>,
     pub chat: TgChat,
     pub text: Option<String>,
 }
@@ -59,6 +60,40 @@ impl TelegramClient {
 
     fn url(&self, method: &str) -> String {
         format!("https://api.telegram.org/bot{}/{}", self.token, method)
+    }
+
+    pub async fn set_my_commands(&self) -> Result<(), reqwest::Error> {
+        let cmds = json!([
+            {"command": "builds", "description": "Live status of all 4 CI pipelines"},
+            {"command": "releases", "description": "Latest GitHub Releases for all builds"},
+            {"command": "get", "description": "Direct downloads for a device (e.g. /get j7xelte)"},
+            {"command": "inspect", "description": "Fetch error log tail for a CircleCI job #"},
+            {"command": "build", "description": "Admin: trigger CI (twrp|ofox|pbrp|kernel)"},
+            {"command": "rerun", "description": "Admin: rerun failed jobs (twrp|ofox|pbrp|kernel)"},
+            {"command": "cancel", "description": "Admin: cancel running CI (twrp|ofox|pbrp|kernel)"},
+            {"command": "help", "description": "Show bot commands and shortcuts"}
+        ]);
+        let _ = self
+            .http
+            .post(self.url("setMyCommands"))
+            .json(&json!({ "commands": cmds }))
+            .send()
+            .await?;
+        Ok(())
+    }
+
+    pub async fn pin_chat_message(&self, chat_id: i64, message_id: i64) -> Result<(), reqwest::Error> {
+        let _ = self
+            .http
+            .post(self.url("pinChatMessage"))
+            .json(&json!({
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "disable_notification": true
+            }))
+            .send()
+            .await?;
+        Ok(())
     }
 
     pub async fn get_updates(&self, offset: i64) -> Result<Vec<TgUpdate>, reqwest::Error> {
@@ -171,6 +206,7 @@ pub fn format_workflow_message(
     jobs: &[Job],
     elapsed_mins: i64,
     release_tag: Option<&str>,
+    commit_line: Option<&str>,
 ) -> String {
     let icon = match status {
         "success" => "✅",
@@ -204,20 +240,26 @@ pub fn format_workflow_message(
 
     let mut msg = format!(
         "{icon} <b>{}</b> — <code>{}</code>\n\
-         Pipeline <b>#{}</b> • <code>{}</code> • {}m\n\
-         <code>{}</code>\n\
-         ✅ {}  ⚙️ {}  ⏳ {}  ❌ {}",
+         Pipeline <b>#{}</b> • <code>{}</code> • {}m\n",
         escape_html(branch_label(branch)),
         escape_html(status),
         pipeline_number,
         escape_html(workflow_name),
-        elapsed_mins,
+        elapsed_mins
+    );
+
+    if let Some(cl) = commit_line {
+        msg.push_str(&format!("🔀 {}\n", escape_html(cl)));
+    }
+
+    msg.push_str(&format!(
+        "<code>{}</code>\n✅ {}  ⚙️ {}  ⏳ {}  ❌ {}",
         bar,
         ok,
         running,
         queued,
         failed.len()
-    );
+    ));
 
     if !failed.is_empty() {
         let preview = failed
@@ -246,6 +288,7 @@ pub fn build_keyboard(
     release_url: Option<&str>,
     downloads: &[DeviceDownload],
     show_downloads: bool,
+    has_failed_jobs: bool,
 ) -> Value {
     let mut rows: Vec<Vec<Value>> = Vec::new();
 
@@ -256,21 +299,27 @@ pub fn build_keyboard(
     top_row.push(json!({ "text": "🔧 CircleCI", "url": workflow_url }));
     rows.push(top_row);
 
-    let mut admin_row = Vec::new();
+    let mut action_row = Vec::new();
+    if has_failed_jobs {
+        action_row.push(json!({
+            "text": "📋 Error Log",
+            "callback_data": format!("err:{}", workflow_id)
+        }));
+    }
     if matches!(status, "running" | "failing" | "on_hold") {
-        admin_row.push(json!({
+        action_row.push(json!({
             "text": "🛑 Cancel",
             "callback_data": format!("cancel:{}", workflow_id)
         }));
     }
     if matches!(status, "failed" | "canceled") {
-        admin_row.push(json!({
+        action_row.push(json!({
             "text": "🔄 Rerun Failed",
             "callback_data": format!("rerun:{}", workflow_id)
         }));
     }
-    if !admin_row.is_empty() {
-        rows.push(admin_row);
+    if !action_row.is_empty() {
+        rows.push(action_row);
     }
 
     if status == "success" && !downloads.is_empty() {
@@ -294,5 +343,22 @@ pub fn build_keyboard(
         }
     }
 
+    json!({ "inline_keyboard": rows })
+}
+
+pub fn build_device_keyboard(downloads: &[DeviceDownload]) -> Value {
+    let mut rows: Vec<Vec<Value>> = Vec::new();
+    for chunk in downloads.chunks(2) {
+        let row = chunk
+            .iter()
+            .map(|d| {
+                json!({
+                    "text": format!("{} ({})", d.label, format_bytes(d.size)),
+                    "url": d.url
+                })
+            })
+            .collect();
+        rows.push(row);
+    }
     json!({ "inline_keyboard": rows })
 }
